@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    name: Scripts and upstream pin
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Scripts parse
+        run: bash -n aur/*.sh
+
+      - name: The Axion build is still upstream
+        run: |
+          grep -q -- '--axion' upstream/scripts/build.sh
+          grep -q -- 'axion-signed' upstream/scripts/build-android.sh ||
+            echo "::warning::upstream/ predates the axion-signed Android mode; the release would fail"
+
+      - name: upstream/ is on a release tag
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' upstream/Cargo.toml | head -n1)"
+          git -C upstream fetch -q --depth=1 origin "refs/tags/v$version:refs/tags/v$version" || {
+            echo "::warning::upstream/ is at $version, which has no tag yet"
+            exit 0
+          }
+          test "$(git -C upstream rev-parse HEAD)" = "$(git -C upstream rev-parse "v$version^{commit}")" ||
+            echo "::warning::upstream/ is not at v$version"

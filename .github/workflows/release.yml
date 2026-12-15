@@ -1,0 +1,352 @@
+name: Release
+
+# A tag vX.Y.Z releases Axion Stream, the `axion` feature build of the
+# upstream/ submodule, which has to be checked out at proton-stream's own
+# vX.Y.Z. Run it by hand to build everything without publishing it.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Tag and upstream version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Determine version
+        id: version
+        run: |
+          upstream="$(sed -n 's/^version = "\([^"]*\)"/\1/p' upstream/Cargo.toml | head -n1)"
+          if [[ $GITHUB_REF == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            # The tag names the upstream release it packs.
+            test "$version" = "$upstream" || {
+              echo "::error::tag $GITHUB_REF_NAME, but upstream/ is at $upstream"
+              exit 1
+            }
+            git -C upstream fetch -q --depth=1 origin "refs/tags/v$version:refs/tags/v$version"
+            test "$(git -C upstream rev-parse HEAD)" = "$(git -C upstream rev-parse "v$version^{commit}")" || {
+              echo "::error::upstream/ is not checked out at proton-stream's v$version"
+              exit 1
+            }
+          else
+            version="$upstream"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building Axion Stream $version from upstream $(git -C upstream describe --tags --always)"
+
+  linux:
+    name: Linux tarball
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # The MSRV upstream's workspace declares.
+          toolchain: "1.96"
+
+      - uses: Swatinem/rust-cache@v2.9.1
+        with:
+          workspaces: upstream
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmpv-dev libwebkit2gtk-4.1-dev
+
+      - name: Build the Axion Stream tarball
+        working-directory: upstream
+        run: |
+          scripts/build.sh --axion tarball
+          cargo tree --locked -e normal -p pstr-app --features pstr-app/axion | grep -qF axion-client
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: upstream/dist/axion-stream-*.tar.gz
+          if-no-files-found: error
+
+  # Cross-compiled from Linux with mingw-w64, as upstream builds Proton Stream's.
+  windows:
+    name: Windows portable .zip
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.96"
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2.9.1
+        with:
+          workspaces: upstream
+
+      - name: Install the cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 zip p7zip-full
+
+      - name: Build the portable .zip
+        working-directory: upstream
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/build-windows.sh --axion --fetch-mpv
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: upstream/dist/axion-stream-*.zip
+          if-no-files-found: error
+
+  # The `axion` flavour's release APK, signed with the key Axion Stream has
+  # always been signed with (the ANDROID_RELEASE_* secrets), so installed
+  # copies update. It bundles a GPL libmpv, whose source ships next to it.
+  android:
+    name: Android APK
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      ANDROID_API: '36'
+      ANDROID_BUILD_TOOLS: '37.0.0'
+      ANDROID_NDK: '30.0.16248370'
+      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/30.0.16248370
+      ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+      ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+      ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The action's default `packages` includes `tools`, which cmdline-tools
+      # 16.0 no longer offers; the SDK pieces are installed below.
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends \
+            autoconf automake build-essential cmake curl git gperf libdbus-1-dev \
+            libtool nasm ninja-build pkg-config python3 unzip wget xz-utils yasm
+          # Not apt's meson: the fontconfig that mpv-android builds needs >= 1.11.
+          pipx install meson==1.12.1
+
+      - name: Install Android SDK and NDK
+        run: >-
+          sdkmanager
+          "platforms;android-${ANDROID_API}"
+          "build-tools;${ANDROID_BUILD_TOOLS}"
+          "ndk;${ANDROID_NDK}"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.96'
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      # The registry and the installed helpers only, as upstream does: the
+      # cargo-ndk target layout confuses rust-cache's target pruning.
+      - uses: Swatinem/rust-cache@v2.9.1
+        with:
+          workspaces: upstream
+          cache-targets: false
+
+      # libmpv depends only on the pinned revision and the build script.
+      - id: libmpv
+        uses: actions/cache/restore@v6
+        with:
+          path: upstream/android/app/build/generated/mpv
+          key: libmpv-${{ hashFiles('upstream/scripts/build-libmpv-android.sh') }}
+
+      - name: Build libmpv
+        working-directory: upstream
+        run: bash scripts/build-libmpv-android.sh
+
+      - if: steps.libmpv.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: upstream/android/app/build/generated/mpv
+          key: ${{ steps.libmpv.outputs.cache-primary-key }}
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Install native build helpers
+        run: |
+          cargo install cargo-ndk --version 4.1.2 --locked
+          cargo install uniffi --version 0.32.0 --features cli --locked
+
+      - name: Restore release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64"
+          test -n "$ANDROID_RELEASE_STORE_PASSWORD"
+          test -n "$ANDROID_RELEASE_KEY_ALIAS"
+          test -n "$ANDROID_RELEASE_KEY_PASSWORD"
+          ANDROID_RELEASE_STORE_FILE="$RUNNER_TEMP/release.jks"
+          echo "ANDROID_RELEASE_STORE_FILE=$ANDROID_RELEASE_STORE_FILE" >> "$GITHUB_ENV"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ANDROID_RELEASE_STORE_FILE"
+
+      - name: Build the signed APK
+        working-directory: upstream
+        run: bash scripts/build-android.sh axion-signed
+
+      - name: Stage release files
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          mkdir -p dist
+          cp upstream/android/app/build/outputs/apk/axion/release/app-axion-release.apk \
+            "dist/axion-stream-$VERSION-android.apk"
+          cp upstream/android/app/build/generated/mpv/mpv-android-source-*.tar.gz dist/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [verify, linux, windows, android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      # Upstream's store changelog for this version, under a line that says
+      # what this build is.
+      - name: Release notes
+        run: |
+          IFS=. read -r major minor patch <<< "${VERSION%%[-+]*}"
+          changelog="upstream/fastlane/metadata/android/en-US/changelogs/$((major * 1000000 + minor * 1000 + patch)).txt"
+          test -s "$changelog" || { echo "::error::$changelog is missing"; exit 1; }
+          {
+            echo "Axion Stream $VERSION, the Axion build of [Proton Stream $VERSION](https://github.com/narrrl/proton-stream/releases/tag/v$VERSION), for self-hosted [Axion](https://github.com/narrrl/axion) servers. Not affiliated with Proton AG."
+            echo
+            cat "$changelog"
+            echo
+            echo "## Downloads"
+            echo
+            echo "- \`axion-stream-$VERSION-x86_64-unknown-linux-gnu.tar.gz\`: Linux, or \`paru -S axion-stream-bin\` on Arch"
+            echo "- \`axion-stream-$VERSION-x86_64-windows.zip\`: Windows, portable"
+            echo "- \`axion-stream-$VERSION-android.apk\`: Android and Android TV, with the source of the libmpv it bundles next to it"
+          } > release-notes.md
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
+
+  aur:
+    name: Publish axion-stream-bin
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    permissions:
+      contents: write
+    env:
+      # makepkg refuses to run as root, so the packaging steps run as `builder`.
+      HOME: /home/builder
+
+    steps:
+      - name: Install packaging tools
+        run: pacman -Syu --noconfirm --needed git openssh pacman-contrib
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # The updated recipe is committed back to main, not to the tag.
+          ref: main
+
+      - name: Create build user
+        run: |
+          useradd --create-home builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+
+      - name: Configure AUR access
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          install -d -m700 -o builder -g builder "$HOME/.ssh"
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$HOME/.ssh/aur"
+          cat > "$HOME/.ssh/config" <<'EOM'
+          Host aur.archlinux.org
+            IdentityFile ~/.ssh/aur
+            User aur
+          EOM
+          # Pin the host key to the fingerprint published on aur.archlinux.org.
+          for attempt in 1 2 3 4 5; do
+            ssh-keyscan -T 15 -t ed25519 aur.archlinux.org > "$HOME/.ssh/known_hosts" &&
+              [ -s "$HOME/.ssh/known_hosts" ] && break
+            echo "ssh-keyscan attempt $attempt returned no key; retrying"
+            sleep 10
+          done
+          ssh-keygen -lf "$HOME/.ssh/known_hosts" | grep -q 'SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4'
+          chown -R builder: "$HOME/.ssh"
+          chmod 600 "$HOME/.ssh/aur"
+          runuser -u builder -- git config --global user.name 'Nils Pukropp'
+          runuser -u builder -- git config --global user.email 'contact@narl.io'
+
+      - name: Update the recipe
+        run: runuser -u builder -- aur/update.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Publish to the AUR
+        run: runuser -u builder -- aur/push.sh
+
+      - name: Commit the updated recipe to main
+        run: |
+          runuser -u builder -- git add aur
+          if ! runuser -u builder -- git diff --cached --quiet; then
+            runuser -u builder -- git commit -m "chore(aur): update axion-stream-bin to ${GITHUB_REF_NAME#v}"
+            runuser -u builder -- git push origin HEAD:main
+          fi

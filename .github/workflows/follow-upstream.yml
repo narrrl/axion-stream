@@ -1,0 +1,57 @@
+name: Follow upstream
+
+# Releases each new proton-stream release from here, every day and by hand:
+# upstream/ moves to it, the commit is tagged, and release.yml builds and
+# publishes the tag. A tag pushed with the workflow's own token starts no
+# other workflow, so release.yml is started for it.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency: follow-upstream
+
+jobs:
+  follow:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          submodules: true
+
+      - name: Move to upstream's latest release
+        id: move
+        run: |
+          latest="$(gh api repos/narrrl/proton-stream/releases/latest --jq .tag_name)"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          tag="$(scripts/follow-upstream.sh "$latest")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Push and release
+        if: steps.move.outputs.tag != ''
+        env:
+          TAG: ${{ steps.move.outputs.tag }}
+        run: |
+          git push --atomic origin HEAD:main "refs/tags/$TAG"
+          gh workflow run release.yml --ref "$TAG"
+
+      # A release that failed would otherwise go unnoticed: the tag exists, so
+      # nothing above runs again.
+      - name: The last release was published
+        if: steps.move.outputs.tag == ''
+        env:
+          LATEST: ${{ steps.move.outputs.latest }}
+        run: |
+          gh release view "$LATEST" >/dev/null || {
+            echo "::error::$LATEST is tagged but has no release; see the Release workflow's runs"
+            exit 1
+          }

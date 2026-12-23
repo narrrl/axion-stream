@@ -33,6 +33,7 @@ repository only builds and releases it:
 |---|---|
 | `upstream/` | proton-stream as a git submodule, checked out at the release it packs |
 | `aur/` | The `axion-stream-bin` AUR recipe and the scripts that update and publish it |
+| `.github/workflows/follow-upstream.yml` | Releases each new proton-stream release from here, every day |
 | `.github/workflows/release.yml` | Builds the Linux tarball, the Windows `.zip` and the signed Android APK, releases them and publishes to the AUR |
 
 Bugs in the app itself go to
@@ -50,6 +51,10 @@ scripts/build-android.sh axion              # Android, debug and release
 ## Releasing
 
 Each release packs the proton-stream release with the same version.
+
+This happens by itself: `.github/workflows/follow-upstream.yml` looks for a new proton-stream release
+every day, moves `upstream/` to it, tags it here and starts the release workflow. Start it by hand
+to release at once. To release without it:
 
 1. Wait for proton-stream's `vX.Y.Z` release.
 2. Move the submodule to it and commit:

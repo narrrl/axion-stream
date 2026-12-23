@@ -15,7 +15,7 @@ jobs:
           submodules: true
 
       - name: Scripts parse
-        run: bash -n aur/*.sh
+        run: bash -n scripts/*.sh aur/*.sh
 
       - name: The Axion build is still upstream
         run: |
